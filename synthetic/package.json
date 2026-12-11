@@ -1,0 +1,9 @@
+{
+  "name": "boot-check",
+  "private": true,
+  "type": "module",
+  "description": "Browser boot checks run by .github/workflows/boot-check-*.yml",
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}
