@@ -64,6 +64,14 @@ BOOT_URL_POS='<address>' node boot-check.mjs --group portals --verbose
 
 `--verbose` is refused inside GitHub Actions.
 
+## Keeping Playwright current
+
+`package.json` pins one exact Playwright version. Dependabot
+(`.github/dependabot.yml`) proposes a newer one once it has been out for a
+week. Nothing tests that pull request: the checks run on a schedule, not on
+pull requests. The first scheduled runs after the merge are the test. If every
+target fails at once right after a bump, revert it.
+
 ## Error-reporting self-test
 
 Run **Boot check (check-in)** by hand with the self-test box ticked. It asks
