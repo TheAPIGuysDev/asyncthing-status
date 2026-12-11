@@ -11,6 +11,13 @@
 # error; no runs at all means missed check-ins. Either alerts via the Sentry
 # "Notify Brandon Rumiser" alert (email + Slack #infrastructure-monitoring).
 #
+# The same check-in also covers the boot checks (boot-check-*.yml). They alert
+# by themselves when a check FAILS. A check that is not running at all alerts
+# nobody, so each time this runs it asks when each one last finished a
+# scheduled run, and reports an error here when that is too long ago. So an
+# error on this monitor means one of two things, and this workflow's own run
+# log says which.
+#
 # SENTRY_HEARTBEAT_URL is a repository variable holding the monitor's
 # check-in URL. It carries the project's public DSN key, which is not secret.
 name: Upptime heartbeat
@@ -20,17 +27,103 @@ on:
     workflows: ["Uptime CI"]
     types: [completed]
 
-permissions: {}
+# `actions: read` lets the first step ask when the boot checks last ran.
+permissions:
+  actions: read
 
 jobs:
   checkin:
     name: Report to Sentry Cron
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
+      # Stalled means: disabled, removed, or no scheduled run that passed or
+      # failed within STALE_AFTER_MINUTES (cancelled and never-started runs do
+      # not count). The checks run four times an hour and GitHub delays or
+      # drops scheduled runs under load, so the limit is eight missed runs:
+      # this is an alarm for "dead", not for "late". If GitHub's API cannot be
+      # read, the answer is "unknown" and this says so without raising it.
+      #
+      # `continue-on-error`: if this step itself breaks, the check-in below
+      # still happens, and reports that.
+      - name: Are the boot checks still running?
+        id: boot
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STALE_AFTER_MINUTES: '120'
+          SCHEDULED_FILES: boot-check-portals.yml boot-check-check-in.yml
+          # The notifier runs only when a check fails, so it has no schedule to
+          # be late for. It only has to exist and be enabled.
+          STATE_ONLY_FILES: boot-check-notify.yml
+        run: |
+          set -euo pipefail
+          errors=$(mktemp)
+          # Prints the response. Returns 0, or 4 for "not found", or 1 after
+          # three failed attempts.
+          fetch() {
+            local attempt body
+            for attempt in 1 2 3; do
+              if body=$(gh api "$1" 2>"$errors"); then
+                printf '%s' "$body"
+                return 0
+              fi
+              if grep -q 'HTTP 404' "$errors"; then
+                return 4
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          now=$(date -u +%s)
+          stalled=""
+          for file in $SCHEDULED_FILES $STATE_ONLY_FILES; do
+            base="repos/${GITHUB_REPOSITORY}/actions/workflows/${file}"
+            if workflow=$(fetch "$base"); then
+              :
+            elif [ "$?" -eq 4 ]; then
+              stalled="${stalled}${file} does not exist; "
+              continue
+            else
+              echo "::warning::Could not read ${file} from the API, so whether it is running is unknown this time."
+              continue
+            fi
+
+            state=$(jq -r '.state' <<< "$workflow")
+            if [ "$state" != "active" ]; then
+              stalled="${stalled}${file} is ${state}; "
+              continue
+            fi
+            case " $STATE_ONLY_FILES " in
+              *" $file "*)
+                echo "${file}: ${state}"
+                continue
+                ;;
+            esac
+
+            if ! runs=$(fetch "${base}/runs?event=schedule&status=completed&per_page=20"); then
+              echo "::warning::Could not read the runs of ${file} from the API, so whether it is running is unknown this time."
+              continue
+            fi
+            last=$(jq -r '[.workflow_runs[]
+                           | select(.conclusion == "success" or .conclusion == "failure")][0].created_at // empty' <<< "$runs")
+            # No such run yet: count from when the workflow was added.
+            since=${last:-$(jq -r '.created_at' <<< "$workflow")}
+            age=$(( (now - $(date -u -d "$since" +%s)) / 60 ))
+            echo "${file}: last finished scheduled run ${last:-none yet}, counting from ${since}, ${age} min ago"
+            if [ "$age" -gt "$STALE_AFTER_MINUTES" ]; then
+              stalled="${stalled}${file} has not finished a scheduled run for ${age} min; "
+            fi
+          done
+          echo "stalled=${stalled}" >> "$GITHUB_OUTPUT"
+
       - name: Check in
         env:
           URL: ${{ vars.SENTRY_HEARTBEAT_URL }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          STALLED: ${{ steps.boot.outputs.stalled }}
+          BOOT_STEP: ${{ steps.boot.outcome }}
         run: |
           set -euo pipefail
           if [ -z "${URL:-}" ]; then
@@ -39,8 +132,25 @@ jobs:
           fi
           case "$CONCLUSION" in
             success) status=ok ;;
-            cancelled|skipped) echo "Uptime CI was $CONCLUSION; no check-in."; exit 0 ;;
+            cancelled|skipped) status="" ;;
             *) status=error ;;   # failure, timed_out, action_required, startup_failure
           esac
+
+          problem="${STALLED:-}"
+          if [ "${BOOT_STEP:-}" != "success" ]; then
+            problem="the step that asks whether the boot checks are running did not finish (${BOOT_STEP:-no outcome}); ${problem}"
+          fi
+          if [ -n "$problem" ]; then
+            status=error
+          fi
+
+          if [ -z "$status" ]; then
+            echo "Uptime CI was $CONCLUSION; no check-in."
+            exit 0
+          fi
           curl -fsS --max-time 20 "${URL}?status=${status}"
           echo "Checked in: status=${status} (Uptime CI conclusion: ${CONCLUSION})"
+          if [ -n "$problem" ]; then
+            echo "::error::Boot checks: ${problem}"
+            exit 1
+          fi
