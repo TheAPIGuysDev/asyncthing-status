@@ -4,6 +4,6 @@
   "type": "module",
   "description": "Browser boot checks run by .github/workflows/boot-check-*.yml",
   "dependencies": {
-    "playwright": "1.65.2"
+    "playwright": "1.66.1"
   }
 }
