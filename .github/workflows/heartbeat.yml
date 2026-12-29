@@ -52,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STALE_AFTER_MINUTES: '120'
-          SCHEDULED_FILES: boot-check-portals.yml boot-check-check-in.yml
+          SCHEDULED_FILES: boot-check-portals.yml boot-check-check-in.yml boot-check-registration.yml
           # The notifier runs only when a check fails, so it has no schedule to
           # be late for. It only has to exist and be enabled.
           STATE_ONLY_FILES: boot-check-notify.yml

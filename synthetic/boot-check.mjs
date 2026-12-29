@@ -15,7 +15,9 @@
  *  2. The first screen rendered (`mustSee` became visible).
  *  3. Where the app shows a spinner while it boots, the spinner went away
  *     (`spinnerGone`).
- *  4. No uncaught exception, and no console error outside the ignore list.
+ *  4. Where the first screen draws without the API (`mustLoad`), the API also
+ *     answered the page's own request with a list.
+ *  5. No uncaught exception, and no console error outside the ignore list.
  *
  * THIS FILE, ITS LOGS AND ITS RUN HISTORY ARE PUBLIC
  * --------------------------------------------------
@@ -33,12 +35,14 @@
  * USAGE
  *   node boot-check.mjs --group portals
  *   node boot-check.mjs --group check-in [--selftest]
+ *   node boot-check.mjs --group registration
  *   node boot-check.mjs --group portals --verbose      (your machine only)
  *
  * ENVIRONMENT
  *   BOOT_URL_ARRIVALS, BOOT_URL_SHOP, BOOT_URL_KDS, BOOT_URL_POS
  *                            addresses for the group "portals"
  *   BOOT_URL_CHECK_IN        address for the group "check-in"
+ *   BOOT_URL_REGISTRATION    address for the group "registration"
  *   BOOT_SELECTOR_CHECK_IN   the element that proves the check-in screen drew
  *   BOOT_IGNORE_CHECK_IN     optional: one more console-noise pattern, check-in
  *   BOOT_CHECK_SELFTEST      "true" does the same as --selftest
@@ -59,6 +63,18 @@ const TIMEOUT_MS = Number(process.env.BOOT_CHECK_TIMEOUT_MS || 30000);
 
 // Third-party embeds and analytics that a visitor's own browser may block.
 const THIRD_PARTY_NOISE = /googletagmanager|google-analytics|doubleclick|facebook\.net/i;
+
+// Visit tracking. Only a target with `blockTracking` uses this: its page reports
+// every visit as marketing traffic, and four robot visits an hour would skew
+// those numbers. Matched requests get an empty answer and never leave the
+// browser. The last entry is the page's own relay to an ad network.
+const TRACKING = [
+  /^https:\/\/([^/]+\.)?(googletagmanager|google-analytics|doubleclick|googleadservices|googlesyndication)\.(com|net)\//i,
+  /^https:\/\/analytics\.google\.com\//i,
+  /^https:\/\/www\.google\.[a-z.]+\/(ccm|rmkt|pagead|ads)\//i,
+  /^https:\/\/([^/]+\.)?facebook\.(com|net)\//i,
+  /^https:\/\/[^/]+\/api\/v1\/facebook-conversion\//i,
+];
 
 const TARGETS = [
   {
@@ -120,6 +136,19 @@ const TARGETS = [
     // This app answers `?__selftest=sentry` by sending one test event and
     // putting the outcome on `window.__sentrySelfTest`.
     selftest: true,
+  },
+  {
+    name: 'registration',
+    group: 'registration',
+    urlEnv: 'BOOT_URL_REGISTRATION',
+    mustSee: 'app-home',
+    // This home page draws in full with no API at all, so seeing it proves only
+    // that the app started. The app loads the session list on every page, and
+    // that answer comes from the database. An empty list passes: it still took
+    // a working database, and it is normal between seasons.
+    mustLoad: /\/api\/v1\/sessions\/(\?|$)/,
+    ignore: /sentry|err-relay/i,
+    blockTracking: true,
   },
 ];
 
@@ -238,6 +267,25 @@ async function checkTarget(browser, target) {
   const selftest = SELFTEST && target.selftest;
 
   try {
+    if (target.blockTracking) {
+      await page.route(
+        (url) => TRACKING.some((pattern) => pattern.test(url.href)),
+        async (route) => {
+          const origin = (await route.request().headerValue('origin')) || '*';
+          await route.fulfill({
+            status: 200,
+            headers: { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true' },
+            body: '',
+          });
+        },
+      );
+    }
+
+    // Listen before navigating, so an early answer is not missed.
+    const loading = target.mustLoad
+      ? page.waitForResponse((res) => target.mustLoad.test(res.url()), { timeout: TIMEOUT_MS }).catch(() => null)
+      : null;
+
     const url = selftest ? config.url + (config.url.includes('?') ? '&' : '?') + '__selftest=sentry' : config.url;
     const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS });
 
@@ -263,6 +311,21 @@ async function checkTarget(browser, target) {
             : `the first screen never appeared within ${TIMEOUT_MS} ms: the app mounted but never finished booting`,
           config.mustSee,
         );
+      }
+    }
+
+    if (loading) {
+      const answer = await loading;
+      if (!answer) {
+        fail(`the API never answered the page's data request within ${TIMEOUT_MS} ms`);
+      } else if (!answer.ok()) {
+        fail(`the API answered the page's data request with HTTP ${answer.status()}`);
+      } else {
+        const data = await answer.json().catch(() => null);
+        const records = Array.isArray(data) ? data : data && data.results;
+        if (!Array.isArray(records)) {
+          fail("the API's answer to the page's data request was not a list");
+        }
       }
     }
 
@@ -336,7 +399,7 @@ async function main() {
   // Every wait has its own timeout. This is the backstop for a hang none of
   // them covers, so a stuck run ends as a FAILURE, which alerts, and not as a
   // cancelled run, which does not.
-  const waits = targets.reduce((sum, target) => sum + 2 + (target.spinnerGone ? 1 : 0) + (target.selftest ? 1 : 0), 0);
+  const waits = targets.reduce((sum, target) => sum + 2 + (target.spinnerGone ? 1 : 0) + (target.mustLoad ? 1 : 0) + (target.selftest ? 1 : 0), 0);
   const deadlineMs = waits * TIMEOUT_MS + 60000;
   setTimeout(() => {
     console.log(`ERROR  the check did not finish within ${Math.round(deadlineMs / 1000)} s and was stopped`);

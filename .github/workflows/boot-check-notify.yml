@@ -6,9 +6,9 @@
 # posts once when it passes again (synthetic/announce-recovery.sh). A manual
 # run that fails always posts.
 #
-# The two checks are separate workflows on purpose. Each keeps its own
+# The checks are separate workflows on purpose. Each keeps its own
 # failing-or-not state here, so one check that stays red cannot hide a new
-# failure in the other.
+# failure in another.
 #
 # SLACK_WEBHOOK_URL is a REPOSITORY secret: organization secrets do not reach a
 # public repository. `workflow_run` only sees workflows in its own repository,
@@ -25,6 +25,7 @@ on:
     workflows:
       - 'Boot check (portals)'
       - 'Boot check (check-in)'
+      - 'Boot check (registration)'
     types: [completed]
 
 # Read-only: this workflow reads job names and earlier runs of the check that
